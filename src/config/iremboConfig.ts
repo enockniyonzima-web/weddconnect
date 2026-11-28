@@ -3,7 +3,7 @@ import crypto from "crypto";
 
 export const iPay = new IremboPay(
      process.env.IPAY_SECRET_KEY || "",
-     (process.env.IPAY_ENVIRONMENT as "sandbox" | "production") || "sandbox"
+     (process.env.IPAY_ENVIRONMENT as "sandbox" | "production") || "production"
 );
 
 export const IPAY_PAYMENT_ACCOUNT_IDENTIFIER = process.env.IPAY_PAYMENT_ACCOUNT_IDENTIFIER || "";
