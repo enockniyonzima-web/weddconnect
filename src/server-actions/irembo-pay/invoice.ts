@@ -13,6 +13,7 @@ import {
 import { getAuthContext } from "@/lib/auth-guard";
 import { USD_TO_RWF_RATE } from "@/common/CommonTypes";
 import { RevalidatePages } from "@/services/Server";
+import { normalizeRwPhone, PHONE_HINT } from "@/lib/phone";
 
 type TCreateInvoiceResult = {
      error?: string;
@@ -26,6 +27,8 @@ type TCreateInvoiceResult = {
      resumedFrom?: Date;
      /** How many earlier unpaid invoices were closed (so they can no longer be paid). */
      closedPrevious?: number;
+     /** The saved phone number can't be used for payment — ask the client for it again. */
+     needsPhone?: boolean;
 };
 
 const START_FAILED = "We couldn't start your payment just now. Please try again in a moment. You haven't been charged.";
@@ -48,9 +51,16 @@ export async function createSubscriptionInvoice(subscriptionId: number, phone?: 
      // Google sign-ups get a Client row auto-created with phone:"" (see auth/login/layout.tsx) —
      // so `user.client` alone isn't proof of a usable phone. Persist a freshly-given phone onto
      // that existing client rather than silently discarding it because `user.client` was truthy.
+     // Payments need a clean 07XXXXXXXX number. A newly typed number is cleaned and saved; a saved
+     // number that can't be used (old or mistyped) is replaced by the one the client gives now.
+     const givenPhone = phone ? normalizeRwPhone(phone) : null;
+     if (phone && !givenPhone) return { error: `That phone number doesn't look right. ${PHONE_HINT}`, needsPhone: true };
+
      let client: { id: number; name: string; phone: string } | null = user.client;
-     if (!client || !client.phone) {
-          if (!phone) return { error: "Please enter your phone number so we can set up your payment." };
+     const savedPhone = normalizeRwPhone(client?.phone);
+     if (!client || !savedPhone || (givenPhone && givenPhone !== client.phone)) {
+          if (!givenPhone && !savedPhone) return { error: `Please enter your phone number so we can set up your payment. ${PHONE_HINT}`, needsPhone: true };
+          phone = givenPhone ?? savedPhone!;
           try {
                client = client
                     ? await updateClientPhone(client.id, phone)
@@ -61,7 +71,9 @@ export async function createSubscriptionInvoice(subscriptionId: number, phone?: 
                client = null;
           }
      }
-     if (!client) return { error: "Please enter your phone number so we can set up your payment." };
+     if (!client) return { error: `We couldn't save your phone number. ${PHONE_HINT}`, needsPhone: true };
+     const payerPhone = normalizeRwPhone(client.phone);
+     if (!payerPhone) return { error: `Please enter your phone number so we can set up your payment. ${PHONE_HINT}`, needsPhone: true };
 
      const rwfAmount = plan.currency === "RWF" ? plan.price : Math.round(plan.price * USD_TO_RWF_RATE);
 
@@ -105,7 +117,7 @@ export async function createSubscriptionInvoice(subscriptionId: number, phone?: 
           if (!keep && samePlan && invoiceRemainingMs(tx, invoice) >= REUSE_MIN_REMAINING_MS) {
                keep = item;
           } else {
-               await cancelOpenTransaction({ id: tx.id, invoiceNumber: tx.invoiceNumber }, invoice);
+               await cancelOpenTransaction({ id: tx.id, invoiceNumber: tx.invoiceNumber, createdAt: tx.createdAt }, invoice);
                closedPrevious++;
           }
      }
@@ -130,7 +142,7 @@ export async function createSubscriptionInvoice(subscriptionId: number, phone?: 
           reservation = await prisma.transaction.create({
                data: {
                     amount: rwfAmount, quantity: 1, price: rwfAmount,
-                    status: "pending", payNumber: client.phone, transactionMethod: "IremboPay",
+                    status: "pending", payNumber: payerPhone, transactionMethod: "IremboPay",
                     provider: "IREMBO_PAY", transactionStatus: "PENDING",
                     pendingKey: clientSub.id,
                     subscription: { connect: { id: plan.id } },
@@ -152,7 +164,7 @@ export async function createSubscriptionInvoice(subscriptionId: number, phone?: 
                description: `${plan.name} subscription`,
                expiryAt: invoiceExpiryFrom(reservation.createdAt).toISOString(),
                language: "EN",
-               customer: { email: user.email, name: client.name, phoneNumber: client.phone },
+               customer: { email: user.email, name: client.name, phoneNumber: payerPhone },
           });
      } catch (error) {
           unstable_rethrow(error);
