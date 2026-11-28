@@ -186,7 +186,7 @@ export default function CategoryForm({ category, features = [] }: CategoryFormPr
                                         className="absolute top-2 right-2 bg-gray-900/80 hover:bg-red-600/80 rounded-lg p-1.5 cursor-pointer transition-colors"
                                         onClick={handleImageDelete}
                                    >
-                                        <MaterialIcons.delete className="text-red-400 hover:text-white text-lg" titleAccess="Delete image" />
+                                        <MaterialIcons.delete size={18} className="text-red-400 hover:text-white" aria-label="Delete image" />
                                    </button>
                               </div>
                          ) : (

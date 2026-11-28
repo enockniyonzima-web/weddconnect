@@ -2,24 +2,27 @@ import { ENotificationType } from '@/common/CommonTypes';
 import { NotificationCard } from '../components/Notifications/ManNotificationCard';
 import { createRoot } from "react-dom/client";
 
-export const showMainNotification = (message: string, type: ENotificationType) => {
-      const mainNotificationContainer = document.getElementById('main-notification-container');
+/**
+ * Shows a notification card on top of everything. Longer messages and errors stay up longer so
+ * people have time to read them; hovering pauses the timer.
+ */
+export const showMainNotification = (message: string, type: ENotificationType, options?: { title?: string; duration?: number }) => {
+     const container = document.getElementById('main-notification-container');
+     if (!container) {
+          console.error('Notification container not found');
+          return;
+     }
 
-      if (!mainNotificationContainer) {
-      console.error('Notification container not found');
-      return;
-      }
+     const notificationDiv = document.createElement('div');
+     container.appendChild(notificationDiv);
+     const root = createRoot(notificationDiv);
 
-   // Create a new div for each notification to allow stacking
-      const notificationDiv = document.createElement('div');
-      mainNotificationContainer.appendChild(notificationDiv);
+     const base = type === ENotificationType.FAIL ? 7000 : type === ENotificationType.WARNING ? 6000 : 4500;
+     const duration = options?.duration ?? Math.min(12000, base + message.length * 25);
 
-      const notificationRoot = createRoot(notificationDiv);
-      notificationRoot.render(<NotificationCard type={type} message={message} />);
-
-   // Remove the notification after 10 seconds
-      setTimeout(() => {
-            notificationRoot.unmount();
-            notificationDiv.remove(); // Remove the div after unmounting the component
-   }, 3000); // 3 seconds
+     const cleanup = () => {
+          root.unmount();
+          notificationDiv.remove();
+     };
+     root.render(<NotificationCard type={type} message={message} title={options?.title} duration={duration} onDone={() => setTimeout(cleanup, 0)} />);
 };

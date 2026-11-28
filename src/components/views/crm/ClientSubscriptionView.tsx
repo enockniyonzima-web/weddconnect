@@ -5,207 +5,366 @@ import { InputSize } from "@/components/ui/forms/text-input";
 import { cn } from "@/lib/utils";
 import { TSubscriptionCard } from "@/select-types/subscription";
 import { Dialog, DialogPanel } from "@headlessui/react";
-import { CheckCircle, Loader2, Phone, ShieldCheck, Wallet, X, XCircle } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
+import {
+     CheckCircle, CheckCircle2, Loader2, Phone, ShieldCheck, Wallet, X, Smartphone, CreditCard,
+     Landmark, Clock, RotateCcw, Info, AlertTriangle, PartyPopper, MessageCircle, ArrowRight,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import { createSubscriptionInvoice } from "@/server-actions/irembo-pay/invoice";
-import { loadIremboScript, payInvoice, pollInvoiceStatus } from "@/util/iremboWidget";
+import { loadIremboScript, payInvoice, watchPayment, TPollOutcome } from "@/util/iremboWidget";
 import { showMainNotification } from "@/util/NotificationFuncs";
 import { ENotificationType } from "@/common/CommonTypes";
 import { formatPrice } from "@/util/stringFuncs";
+import { ContactInfo } from "@/lib/data/contact-info";
 import Link from "next/link";
 
-type Step = 1 | 2 | 3 | 4; // 1 summary, 2 confirming, 3 success, 4 not confirmed
+/**
+ * choose     → plan summary, "Pay now"
+ * paying     → the secure payment window is open
+ * confirming → window closed, we are checking whether the money arrived
+ * success / failed / waiting / partial → final, friendly outcomes
+ */
+type Phase = "choose" | "paying" | "confirming" | "success" | "failed" | "waiting" | "partial";
+type Notice = { tone: "error" | "warning" | "info"; text: string } | null;
+
+const SUPPORT_PHONE = ContactInfo[0]?.phone ?? "";
+const STEPS = ["Choose plan", "Pay", "Confirmed"] as const;
+const stepIndex = (p: Phase) => (p === "choose" ? 0 : p === "success" ? 2 : 1);
+
+/** Changing reassurance while we wait, so nobody thinks it froze. */
+const waitingMessage = (elapsedMs: number) => {
+     if (elapsedMs < 20_000) return { title: "Checking your payment…", text: "This usually takes a few seconds." };
+     if (elapsedMs < 90_000) return { title: "Waiting for confirmation", text: "If you paid by mobile money, please approve the request on your phone. Card and bank payments are being confirmed too." };
+     return { title: "Almost there…", text: "Some payments take a few minutes to be confirmed. You can keep this window open, or come back later: your plan will be activated automatically." };
+};
 
 export const ClientSubscriptionView = ({ subscription, onComplete }: { subscription: TSubscriptionCard; onComplete: () => void }) => {
      const { user } = useAuthContext();
-     const [step, setStep] = useState<Step>(1);
+     const router = useRouter();
+     const [phase, setPhase] = useState<Phase>("choose");
      const [loading, setLoading] = useState(false);
+     const [notice, setNotice] = useState<Notice>(null);
+     const [elapsed, setElapsed] = useState(0);
      const [phone, setPhone] = useState(user?.client?.phone || "");
-     const cancelPoll = useRef<(() => void) | null>(null);
-     // Shown on the "confirming" step so the client always knows exactly which invoice they're paying.
-     const [invoiceInfo, setInvoiceInfo] = useState<{ number: string; amount?: number; resumedFrom?: Date; closedPrevious: number } | null>(null);
-
-     // Google sign-ups get a Client row with phone:"" auto-created on first login — they've
-     // never actually given us a phone number, so (unlike returning clients) we still need to ask.
+     const [payment, setPayment] = useState<{ number: string; amount?: number; resumedFrom?: Date; closedPrevious: number } | null>(null);
+     const stopWatching = useRef<(() => void) | null>(null);
      const needsPhone = !user?.client?.phone;
 
-     useEffect(() => () => cancelPoll.current?.(), []);
+     useEffect(() => () => stopWatching.current?.(), []);
 
-     // Guard: active subscription
-     if (user?.client?.subscription?.expiryAt) {
+     // Already subscribed: nothing to pay.
+     if (phase === "choose" && user?.client?.subscription?.expiryAt) {
           const exp = new Date(user.client.subscription.expiryAt);
           if (exp > new Date()) {
                return (
                     <div className="flex flex-col items-center gap-4 py-8 text-center">
                          <CheckCircle size={48} className="text-blue-400" />
-                         <h3 className="text-lg font-bold text-white">You have an active subscription</h3>
-                         <p className="text-sm text-gray-400 max-w-xs">Your <span className="text-blue-400 font-medium">{user.client.subscription.subscription.name}</span> plan is active until {exp.toLocaleDateString()}.</p>
-                         <Link href="/posts" className="mt-2 px-6 py-2.5 rounded-full bg-blue-600 text-white text-sm font-medium hover:bg-blue-500 transition-colors">Browse Posts</Link>
+                         <h3 className="text-lg font-bold text-white">You&apos;re already subscribed</h3>
+                         <p className="max-w-xs text-sm text-gray-400">Your <span className="font-medium text-blue-300">{user.client.subscription.subscription.name}</span> plan is active until {exp.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })}.</p>
+                         <Link href="/posts" onClick={onComplete} className="mt-2 rounded-full bg-blue-600 px-6 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-500">Browse vendors</Link>
                     </div>
                );
           }
      }
 
+     const finish = (outcome: TPollOutcome) => {
+          stopWatching.current = null;
+          if (outcome === "paid") {
+               setPhase("success");
+               showMainNotification(`Your ${subscription.name} plan is now active. Enjoy!`, ENotificationType.PASS, { title: "Payment received" });
+               router.refresh();
+          } else if (outcome === "closed") {
+               setPhase("failed");
+          } else if (outcome === "partial") {
+               setPhase("partial");
+          } else {
+               setPhase("waiting");
+          }
+     };
+
+     const startWatching = (invoiceNumber: string, maxMs?: number) => {
+          stopWatching.current?.();
+          setElapsed(0);
+          setPhase("confirming");
+          stopWatching.current = watchPayment(invoiceNumber, { onOutcome: finish, onTick: setElapsed }, maxMs);
+     };
+
+     const openPaymentWindow = async (invoiceNumber: string) => {
+          try {
+               await loadIremboScript();
+          } catch {
+               setPhase("choose");
+               setNotice({ tone: "error", text: "We couldn't open the payment window. Please check your internet connection and try again. You haven't been charged." });
+               return;
+          }
+          setPhase("paying");
+          // The window closing doesn't tell us whether they paid — we always check on the server.
+          payInvoice(invoiceNumber, () => startWatching(invoiceNumber));
+     };
+
      const handlePay = async () => {
-          if (needsPhone && !phone.trim()) return showMainNotification("Enter your phone number", ENotificationType.WARNING);
+          setNotice(null);
+          if (needsPhone && !phone.trim()) {
+               setNotice({ tone: "warning", text: "Please enter your phone number so we can set up your payment." });
+               return;
+          }
           setLoading(true);
           try {
                const res = await createSubscriptionInvoice(subscription.id, needsPhone ? phone.trim() : user?.client?.phone);
-               // A previous invoice turned out to be paid already — it has just been activated.
-               if (res.alreadyPaid) {
-                    setStep(3);
-                    return;
-               }
-               // Another request is mid-flight — not a failure, just ask them to wait.
+               if (res.alreadyPaid) return finish("paid"); // an earlier payment turned out to be complete
                if (res.busy) {
-                    showMainNotification(res.busy, ENotificationType.WARNING);
+                    setNotice({ tone: "info", text: res.busy });
                     return;
                }
                if (res.error || !res.invoiceNumber) {
-                    showMainNotification(res.error || "Could not start payment", ENotificationType.FAIL);
+                    const text = res.error || "We couldn't start your payment just now. Please try again in a moment. You haven't been charged.";
+                    setNotice({ tone: "error", text });
+                    showMainNotification(text, ENotificationType.FAIL, { title: "Payment not started" });
                     return;
                }
-               const invoiceNumber = res.invoiceNumber;
-               setInvoiceInfo({ number: invoiceNumber, amount: res.amount, resumedFrom: res.resumedFrom, closedPrevious: res.closedPrevious ?? 0 });
-               await loadIremboScript();
-               setStep(2);
-               payInvoice(invoiceNumber, () => {
-                    cancelPoll.current = pollInvoiceStatus(invoiceNumber, () => setStep(3), () => setStep(4));
-               });
+               setPayment({ number: res.invoiceNumber, amount: res.amount, resumedFrom: res.resumedFrom, closedPrevious: res.closedPrevious ?? 0 });
+               await openPaymentWindow(res.invoiceNumber);
           } catch {
-               showMainNotification("Application error. Try again later", ENotificationType.FAIL);
+               setNotice({ tone: "error", text: "Something went wrong on our side. Please try again in a moment. You haven't been charged." });
           } finally {
                setLoading(false);
           }
      };
 
+     const tryAgain = () => {
+          stopWatching.current?.();
+          setPhase("choose");
+          void handlePay();
+     };
+
+     const amount = payment?.amount ?? subscription.price;
+     const wait = waitingMessage(elapsed);
+
      return (
           <div className="flex flex-col gap-5">
-               <div className="flex items-center gap-1.5">
-                    {([1, 2, 3] as Step[]).map((s) => (
-                         <div key={s} className={cn("h-1 flex-1 rounded-full transition-all duration-300", step >= s ? "bg-blue-500" : "bg-white/10")} />
-                    ))}
-               </div>
+               {/* Progress */}
+               <ol className="grid grid-cols-3 gap-2" aria-label="Payment steps">
+                    {STEPS.map((label, i) => {
+                         const done = stepIndex(phase) > i || phase === "success";
+                         const current = stepIndex(phase) === i && phase !== "success";
+                         return (
+                              <li key={label} className="flex flex-col gap-1.5">
+                                   <div className="h-1.5 overflow-hidden rounded-full bg-white/10">
+                                        <motion.div className="h-full rounded-full bg-blue-500" initial={false} animate={{ width: done ? "100%" : current ? "50%" : "0%" }} transition={{ duration: 0.4 }} />
+                                   </div>
+                                   <span className={cn("text-[11px] font-medium", done || current ? "text-gray-200" : "text-gray-600")}>{label}</span>
+                              </li>
+                         );
+                    })}
+               </ol>
 
-               {/* Step 1: Plan Summary */}
-               {step === 1 && (
-                    <div className="flex flex-col gap-5">
-                         <div className="rounded-xl border border-blue-600/30 bg-blue-600/10 p-5">
-                              <div className="flex items-start justify-between mb-3">
-                                   <h3 className="text-xl font-bold text-white">{subscription.name}</h3>
-                                   <span className="text-sm font-medium text-blue-300 bg-blue-600/20 px-2.5 py-1 rounded-full border border-blue-600/30">{subscription.duration} {subscription.durationUnit}</span>
+               <AnimatePresence mode="wait">
+                    <motion.div key={phase} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.2 }}>
+                         {phase === "choose" && (
+                              <div className="flex flex-col gap-5">
+                                   {notice && <NoticeBox notice={notice} />}
+                                   <div className="rounded-2xl border border-blue-600/30 bg-blue-600/10 p-5">
+                                        <div className="mb-3 flex items-start justify-between gap-3">
+                                             <h3 className="text-xl font-bold text-white">{subscription.name}</h3>
+                                             <span className="shrink-0 rounded-full border border-blue-600/30 bg-blue-600/20 px-2.5 py-1 text-sm font-medium text-blue-200">{subscription.duration} {subscription.durationUnit}{subscription.duration === 1 ? "" : "s"}</span>
+                                        </div>
+                                        <p className="mb-4"><span className="text-3xl font-extrabold text-white">Rwf {formatPrice(subscription.price)}</span><span className="ml-1.5 text-sm text-gray-400">one payment</span></p>
+                                        {subscription.benefits && subscription.benefits.length > 0 && (
+                                             <ul className="flex flex-col gap-2">
+                                                  {subscription.benefits.map((b, i) => (
+                                                       <li key={i} className="flex items-center gap-2 text-sm text-gray-300"><CheckCircle size={14} className="shrink-0 text-blue-400" />{b}</li>
+                                                  ))}
+                                             </ul>
+                                        )}
+                                   </div>
+
+                                   {needsPhone && (
+                                        <label className="flex flex-col gap-1.5">
+                                             <span className="text-xs font-medium text-gray-300">Your phone number <span className="text-rose-400">*</span></span>
+                                             <input
+                                                  type="tel" inputMode="tel" autoComplete="tel"
+                                                  value={phone}
+                                                  onChange={(e) => setPhone(e.target.value)}
+                                                  placeholder="e.g. 0788 000 000"
+                                                  className="w-full rounded-xl border border-white/10 bg-black/30 px-4 py-3 text-sm text-white transition-colors placeholder:text-gray-600 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                                             />
+                                             <span className="text-[11px] text-gray-500">We only ask for this once, to set up your account.</span>
+                                        </label>
+                                   )}
+
+                                   <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3.5">
+                                        <p className="mb-2 text-xs font-medium text-gray-300">You can pay with</p>
+                                        <div className="flex flex-wrap gap-2 text-xs text-gray-300">
+                                             <span className="inline-flex items-center gap-1.5 rounded-full bg-white/5 px-2.5 py-1"><Smartphone size={13} className="text-blue-300" /> Mobile money</span>
+                                             <span className="inline-flex items-center gap-1.5 rounded-full bg-white/5 px-2.5 py-1"><CreditCard size={13} className="text-blue-300" /> Bank card</span>
+                                             <span className="inline-flex items-center gap-1.5 rounded-full bg-white/5 px-2.5 py-1"><Landmark size={13} className="text-blue-300" /> Other options shown next</span>
+                                        </div>
+                                   </div>
+
+                                   <button type="button" disabled={loading} onClick={handlePay} className="flex w-full items-center justify-center gap-2 rounded-full bg-blue-600 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-blue-500 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50">
+                                        {loading ? <><Loader2 size={16} className="animate-spin" /> Getting your payment ready…</> : <>Pay Rwf {formatPrice(subscription.price)} now <ArrowRight size={16} /></>}
+                                   </button>
+                                   <p className="flex items-center justify-center gap-1.5 text-center text-[11px] text-gray-500"><ShieldCheck size={12} /> Secure payment. You&apos;ll never be charged twice for the same plan.</p>
                               </div>
-                              <div className="mb-4">
-                                   <span className="text-3xl font-extrabold text-white">{subscription.currency}{formatPrice(subscription.price)}</span>
-                                   <span className="text-gray-400 text-sm ml-1.5">/ {subscription.durationUnit}</span>
-                              </div>
-                              {subscription.benefits && subscription.benefits.length > 0 && (
-                                   <ul className="flex flex-col gap-2">
-                                        {subscription.benefits.map((b, i) => (
-                                             <li key={i} className="flex items-center gap-2 text-sm text-gray-300">
-                                                  <CheckCircle size={14} className="text-blue-400 shrink-0" />
-                                                  {b}
-                                             </li>
-                                        ))}
-                                   </ul>
-                              )}
-                              {subscription.description && (
-                                   <p className="text-xs text-gray-500 mt-3 pt-3 border-t border-white/10">{subscription.description}</p>
-                              )}
-                         </div>
-                         {needsPhone && (
-                              <label className="flex flex-col gap-1.5">
-                                   <span className="text-xs text-gray-400 font-medium">Phone Number <span className="text-red-400">*</span></span>
-                                   <input
-                                        type="text"
-                                        value={phone}
-                                        onChange={(e) => setPhone(e.target.value)}
-                                        placeholder="e.g. 0788000000"
-                                        className="w-full bg-black/30 border border-white/10 rounded-lg px-4 py-2.5 text-sm text-white placeholder:text-gray-600 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500/30 transition-colors"
-                                   />
-                                   <span className="text-[11px] text-gray-500">We need this once to set up your account — you won&apos;t be asked again.</span>
-                              </label>
                          )}
-                         <button type="button" disabled={loading || (needsPhone && !phone.trim())} onClick={handlePay} className="w-full py-3 rounded-full bg-blue-600 text-white font-semibold text-sm hover:bg-blue-500 transition-colors disabled:opacity-40 disabled:cursor-not-allowed active:scale-[0.98]">
-                              {loading ? "Starting payment..." : "Pay with IremboPay →"}
-                         </button>
-                    </div>
-               )}
 
-               {/* Step 2: Confirming (widget open / polling) */}
-               {step === 2 && (
-                    <div className="flex flex-col items-center gap-5 py-8 text-center">
-                         <Loader2 size={40} className="text-blue-400 animate-spin" />
-                         <div>
-                              <h3 className="text-lg font-bold text-white">Confirming your payment...</h3>
-                              <p className="text-sm text-gray-400 mt-2 max-w-xs">Complete the payment in the IremboPay window. This updates automatically once it&apos;s confirmed.</p>
-                         </div>
-                         {invoiceInfo && <InvoiceNotice info={invoiceInfo} />}
-                    </div>
-               )}
+                         {phase === "paying" && (
+                              <div className="flex flex-col items-center gap-4 py-6 text-center">
+                                   <span className="flex size-16 items-center justify-center rounded-full bg-blue-500/10"><Wallet size={28} className="text-blue-300" /></span>
+                                   <div>
+                                        <h3 className="text-lg font-bold text-white">Complete your payment</h3>
+                                        <p className="mx-auto mt-2 max-w-xs text-sm text-gray-400">Choose how you&apos;d like to pay in the secure window and follow the steps. We&apos;ll confirm it here as soon as you&apos;re done.</p>
+                                   </div>
+                                   {payment && <PaymentSummary payment={payment} amount={amount} />}
+                              </div>
+                         )}
 
-               {/* Step 3: Success */}
-               {step === 3 && (
-                    <div className="flex flex-col items-center gap-5 py-4 text-center">
-                         <div className="h-16 w-16 rounded-full bg-green-500/10 border border-green-500/20 flex items-center justify-center">
-                              <CheckCircle size={32} className="text-green-400" />
-                         </div>
-                         <div>
-                              <h3 className="text-xl font-bold text-white">Payment Successful!</h3>
-                              <p className="text-sm text-gray-400 mt-2 max-w-xs">Your subscription is now active. Enjoy full access to WeddConnect.</p>
-                         </div>
-                         <Link href="/posts" onClick={onComplete} className="px-6 py-2.5 rounded-full bg-blue-600 text-white text-sm font-medium hover:bg-blue-500 transition-colors">Browse Posts</Link>
-                    </div>
-               )}
+                         {phase === "confirming" && (
+                              <div className="flex flex-col items-center gap-4 py-6 text-center">
+                                   <span className="relative flex size-16 items-center justify-center">
+                                        <span className="absolute inset-0 animate-ping rounded-full bg-blue-500/20" />
+                                        <Loader2 size={36} className="animate-spin text-blue-400" />
+                                   </span>
+                                   <div aria-live="polite">
+                                        <h3 className="text-lg font-bold text-white">{wait.title}</h3>
+                                        <p className="mx-auto mt-2 max-w-xs text-sm text-gray-400">{wait.text}</p>
+                                   </div>
+                                   {payment && <PaymentSummary payment={payment} amount={amount} />}
+                                   <div className="grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
+                                        {payment && (
+                                             <button type="button" onClick={() => openPaymentWindow(payment.number)} className="rounded-full border border-white/10 py-2.5 text-sm text-gray-200 transition-colors hover:bg-white/5">
+                                                  I haven&apos;t paid yet
+                                             </button>
+                                        )}
+                                        <button type="button" onClick={() => { stopWatching.current?.(); onComplete(); }} className="rounded-full border border-white/10 py-2.5 text-sm text-gray-400 transition-colors hover:bg-white/5">
+                                             I&apos;ll come back later
+                                        </button>
+                                   </div>
+                              </div>
+                         )}
 
-               {/* Step 4: Not confirmed in time */}
-               {step === 4 && (
-                    <div className="flex flex-col items-center gap-5 py-4 text-center">
-                         <div className="h-16 w-16 rounded-full bg-red-500/10 border border-red-500/20 flex items-center justify-center">
-                              <XCircle size={32} className="text-red-400" />
-                         </div>
-                         <div>
-                              <h3 className="text-xl font-bold text-white">Payment Not Confirmed</h3>
-                              <p className="text-sm text-gray-400 mt-2 max-w-xs">We couldn&apos;t confirm your payment yet. If you completed it, contact us — otherwise try again. Trying again reopens the same invoice, so you won&apos;t be charged twice.</p>
-                         </div>
-                         <div className="grid grid-cols-2 gap-2 w-full">
-                              <button type="button" onClick={handlePay} className="py-2.5 rounded-full border border-white/10 text-sm text-gray-300 hover:bg-white/5 transition-colors">Try Again</button>
-                              <Link href="tel:0788399021" className="flex items-center justify-center gap-1.5 py-2.5 rounded-full bg-blue-600/80 text-white text-sm font-medium hover:bg-blue-600 transition-colors"><Phone size={14} /> Call Us</Link>
-                         </div>
-                    </div>
+                         {phase === "success" && (
+                              <div className="flex flex-col items-center gap-5 py-4 text-center">
+                                   <motion.span initial={{ scale: 0.6, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} transition={{ type: "spring", stiffness: 260, damping: 16 }} className="flex size-20 items-center justify-center rounded-full border border-emerald-500/30 bg-emerald-500/10">
+                                        <PartyPopper size={34} className="text-emerald-300" />
+                                   </motion.span>
+                                   <div>
+                                        <h3 className="text-xl font-bold text-white">You&apos;re all set!</h3>
+                                        <p className="mx-auto mt-2 max-w-xs text-sm text-gray-400">We received your payment. Your <span className="font-medium text-white">{subscription.name}</span> plan is now active, so you can contact all the wedding vendors you like.</p>
+                                   </div>
+                                   <Link href="/posts" onClick={onComplete} className="inline-flex items-center gap-2 rounded-full bg-blue-600 px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-blue-500">Start browsing vendors <ArrowRight size={15} /></Link>
+                              </div>
+                         )}
+
+                         {phase === "failed" && (
+                              <Outcome
+                                   icon={<RotateCcw size={30} className="text-amber-300" />}
+                                   tone="amber"
+                                   title="Your payment didn't go through"
+                                   text="No worries: this attempt wasn't completed, so you haven't been charged. This can happen if the payment was cancelled, took too long, or there wasn't enough balance. If money did leave your account, it will still be credited to your plan automatically. You can try again whenever you're ready."
+                                   primary={{ label: "Try again", onClick: tryAgain }}
+                              />
+                         )}
+
+                         {phase === "waiting" && (
+                              <Outcome
+                                   icon={<Clock size={30} className="text-blue-300" />}
+                                   tone="blue"
+                                   title="We're still waiting for confirmation"
+                                   text="Your payment may still be on its way. Some payments take a little longer to be confirmed. You can close this window: as soon as it's confirmed, your plan is activated automatically and you'll see it on your profile."
+                                   primary={payment ? { label: "Check again", onClick: () => startWatching(payment.number, 2 * 60 * 1000) } : undefined}
+                                   secondary={{ label: "Close for now", onClick: onComplete }}
+                              />
+                         )}
+
+                         {phase === "partial" && (
+                              <Outcome
+                                   icon={<AlertTriangle size={30} className="text-amber-300" />}
+                                   tone="amber"
+                                   title="We received part of your payment"
+                                   text="Only part of the amount arrived. Please contact us and we'll sort it out with you quickly. You won't lose what you already paid."
+                                   primary={SUPPORT_PHONE ? { label: "Call us", href: `tel:${SUPPORT_PHONE}` } : undefined}
+                                   secondary={SUPPORT_PHONE ? { label: "WhatsApp us", href: `https://wa.me/${SUPPORT_PHONE.replace(/\D/g, "")}` } : undefined}
+                              />
+                         )}
+                    </motion.div>
+               </AnimatePresence>
+
+               {(phase === "failed" || phase === "waiting") && SUPPORT_PHONE && (
+                    <p className="text-center text-xs text-gray-500">
+                         Need help? <a href={`tel:${SUPPORT_PHONE}`} className="text-blue-300 hover:text-blue-200">Call</a> or <a href={`https://wa.me/${SUPPORT_PHONE.replace(/\D/g, "")}`} target="_blank" rel="noopener noreferrer" className="text-emerald-300 hover:text-emerald-200">WhatsApp us</a>. We&apos;re happy to help.
+                    </p>
                )}
           </div>
      );
 };
 
-// Reassures the client about exactly what they're paying: the invoice number to match against
-// IremboPay / their mobile-money prompt, and — when relevant — that an earlier invoice was reused
-// or closed, so they can never be charged twice for the same subscription.
-const InvoiceNotice = ({ info }: { info: { number: string; amount?: number; resumedFrom?: Date; closedPrevious: number } }) => (
-     <div className="w-full flex flex-col gap-3 text-left">
-          <div className="flex items-center justify-between rounded-lg bg-white/5 border border-white/10 px-4 py-2.5 text-xs">
-               <span className="text-gray-400">Invoice No. <span className="text-white font-mono font-medium">{info.number}</span></span>
-               {info.amount !== undefined && <span className="text-white font-medium">Rwf {formatPrice(info.amount)}</span>}
+const NOTICE_STYLES = {
+     error: { box: "border-rose-500/30 bg-rose-500/10 text-rose-100", icon: AlertTriangle, iconCls: "text-rose-300" },
+     warning: { box: "border-amber-500/30 bg-amber-500/10 text-amber-100", icon: AlertTriangle, iconCls: "text-amber-300" },
+     info: { box: "border-blue-500/30 bg-blue-500/10 text-blue-100", icon: Info, iconCls: "text-blue-300" },
+};
+
+/** Message shown inside the payment window itself, so it can never be hidden behind anything. */
+const NoticeBox = ({ notice }: { notice: NonNullable<Notice> }) => {
+     const s = NOTICE_STYLES[notice.tone];
+     return (
+          <motion.div role={notice.tone === "error" ? "alert" : "status"} initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} className={cn("flex gap-3 rounded-xl border p-3.5 text-sm leading-relaxed", s.box)}>
+               <s.icon size={18} className={cn("mt-0.5 shrink-0", s.iconCls)} />
+               <p>{notice.text}</p>
+          </motion.div>
+     );
+};
+
+type Action = { label: string; onClick?: () => void; href?: string };
+const ActionBtn = ({ a, primary }: { a: Action; primary?: boolean }) => {
+     const cls = primary
+          ? "flex items-center justify-center gap-1.5 rounded-full bg-blue-600 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-500"
+          : "flex items-center justify-center gap-1.5 rounded-full border border-white/10 py-2.5 text-sm text-gray-300 transition-colors hover:bg-white/5";
+     const icon = a.href?.startsWith("tel:") ? <Phone size={14} /> : a.href?.includes("wa.me") ? <MessageCircle size={14} /> : null;
+     return a.href
+          ? <a href={a.href} target={a.href.startsWith("http") ? "_blank" : undefined} rel="noopener noreferrer" className={cls}>{icon}{a.label}</a>
+          : <button type="button" onClick={a.onClick} className={cls}>{a.label}</button>;
+};
+
+const Outcome = ({ icon, tone, title, text, primary, secondary }: { icon: React.ReactNode; tone: "amber" | "blue"; title: string; text: string; primary?: Action; secondary?: Action }) => (
+     <div className="flex flex-col items-center gap-5 py-4 text-center">
+          <span className={cn("flex size-16 items-center justify-center rounded-full border", tone === "amber" ? "border-amber-500/25 bg-amber-500/10" : "border-blue-500/25 bg-blue-500/10")}>{icon}</span>
+          <div>
+               <h3 className="text-xl font-bold text-white">{title}</h3>
+               <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-gray-400">{text}</p>
           </div>
-          {(info.resumedFrom || info.closedPrevious > 0) && (
-               <div className="flex gap-2.5 rounded-lg border border-blue-600/30 bg-blue-600/10 px-4 py-3">
-                    <ShieldCheck size={16} className="text-blue-400 shrink-0 mt-0.5" />
-                    <div className="flex flex-col gap-1 text-xs text-gray-300">
-                         {info.resumedFrom && (
-                              <p>You already started a payment for this plan on {new Date(info.resumedFrom).toLocaleString()}. We&apos;ve reopened that same invoice instead of creating a new one, so <span className="text-white font-medium">you will only be charged once</span>.</p>
-                         )}
-                         {info.closedPrevious > 0 && (
-                              <p>{info.closedPrevious === 1 ? "Your earlier unpaid invoice has" : `Your ${info.closedPrevious} earlier unpaid invoices have`} been cancelled and can no longer be paid, so there&apos;s no risk of paying twice.</p>
-                         )}
-                    </div>
+          {(primary || secondary) && (
+               <div className={cn("grid w-full gap-2", primary && secondary ? "grid-cols-2" : "grid-cols-1")}>
+                    {primary && <ActionBtn a={primary} primary />}
+                    {secondary && <ActionBtn a={secondary} />}
                </div>
           )}
-          <p className="text-[11px] text-gray-500 text-center">Payments are processed securely by IremboPay. Make sure the invoice number above matches the one shown in the IremboPay window.</p>
      </div>
 );
 
-export const ClientSubscriptionViewBtn = ({ subscription, showBtnName = true, showBtnIcon, btnSize = "md", btnTitle = "Choose Plan", onComplete }: { subscription: TSubscriptionCard; showBtnName?: boolean; showBtnIcon?: boolean; btnSize?: InputSize; btnTitle?: string; onComplete?: () => void }) => {
-     const Icon = Wallet;
+// Shows exactly what is being paid, plus reassurance when an earlier payment was reused or closed.
+const PaymentSummary = ({ payment, amount }: { payment: { number: string; resumedFrom?: Date; closedPrevious: number }; amount: number }) => (
+     <div className="flex w-full flex-col gap-3 text-left">
+          <div className="flex items-center justify-between rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-xs">
+               <span className="text-gray-400">Payment reference <span className="font-mono font-medium text-white">{payment.number}</span></span>
+               <span className="font-semibold text-white">Rwf {formatPrice(amount)}</span>
+          </div>
+          {(payment.resumedFrom || payment.closedPrevious > 0) && (
+               <div className="flex gap-2.5 rounded-xl border border-blue-600/30 bg-blue-600/10 px-4 py-3">
+                    <CheckCircle2 size={16} className="mt-0.5 shrink-0 text-blue-300" />
+                    <div className="flex flex-col gap-1 text-xs text-gray-300">
+                         {payment.resumedFrom && <p>You started this payment on {new Date(payment.resumedFrom).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}. We&apos;re continuing that same payment, so <span className="font-medium text-white">you&apos;ll only pay once</span>.</p>}
+                         {payment.closedPrevious > 0 && <p>Your earlier unfinished payment{payment.closedPrevious === 1 ? " was" : "s were"} closed, so there&apos;s no risk of paying twice.</p>}
+                    </div>
+               </div>
+          )}
+     </div>
+);
+
+export const ClientSubscriptionViewBtn = ({ subscription, showBtnName = true, showBtnIcon, btnSize = "md", btnTitle = "Choose Plan", onComplete, className }: { subscription: TSubscriptionCard; showBtnName?: boolean; showBtnIcon?: boolean; btnSize?: InputSize; btnTitle?: string; onComplete?: () => void; className?: string }) => {
      const [open, setOpen] = useState(false);
      const sizeClasses: Record<InputSize, string> = { sm: "h-8 px-3 text-xs gap-1.5", md: "h-10 px-4 text-sm gap-2", lg: "h-12 px-5 text-base gap-2" };
      const iconSizes: Record<InputSize, number> = { sm: 14, md: 16, lg: 18 };
@@ -216,29 +375,28 @@ export const ClientSubscriptionViewBtn = ({ subscription, showBtnName = true, sh
 
      return (
           <>
-               <button type="button" onClick={() => setOpen(true)} className={cn("inline-flex items-center justify-center rounded-full font-medium cursor-pointer transition-all duration-200 active:scale-[0.97] bg-blue-600 text-white shadow-lg shadow-blue-600/20 hover:bg-blue-500", sizeClasses[btnSize])}>
-                    {showBtnIcon && <Icon size={iconSizes[btnSize]} strokeWidth={2} className="shrink-0" />}
+               <button type="button" onClick={() => setOpen(true)} className={cn("inline-flex cursor-pointer items-center justify-center rounded-full bg-blue-600 font-medium text-white shadow-lg shadow-blue-600/20 transition-all duration-200 hover:bg-blue-500 active:scale-[0.97]", sizeClasses[btnSize], className)}>
+                    {showBtnIcon && <Wallet size={iconSizes[btnSize]} strokeWidth={2} className="shrink-0" />}
                     {showBtnName && <span>{btnTitle}</span>}
                </button>
                <Dialog open={open} onClose={() => setOpen(false)} className="relative z-50">
                     <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" aria-hidden="true" />
                     <div className="fixed inset-0 flex items-center justify-center p-4">
-                         <DialogPanel className="relative w-[92vw] max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-white/10 bg-gray-900 shadow-2xl shadow-black/50">
+                         <DialogPanel className="relative max-h-[90vh] w-[92vw] max-w-lg overflow-y-auto rounded-2xl border border-white/10 bg-gray-900 shadow-2xl shadow-black/50">
                               <div className="absolute inset-x-0 top-0 h-0.5 rounded-t-2xl bg-gradient-to-r from-blue-600 via-blue-500 to-blue-900" />
-                              <div className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-white/5 bg-gray-900/95 backdrop-blur-md px-5 py-4 rounded-t-2xl">
+                              <div className="sticky top-0 z-10 flex items-center justify-between gap-3 rounded-t-2xl border-b border-white/5 bg-gray-900/95 px-5 py-4 backdrop-blur-md">
                                    <div className="flex items-center gap-2.5">
-                                        <div className="flex items-center justify-center h-8 w-8 rounded-lg bg-blue-600 text-white shadow-md shadow-blue-600/25"><Wallet size={16} strokeWidth={2} /></div>
+                                        <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-600 text-white shadow-md shadow-blue-600/25"><Wallet size={16} strokeWidth={2} /></div>
                                         <div>
-                                             <h3 className="text-sm font-semibold text-white">Subscribe to {subscription.name}</h3>
-                                             <p className="text-xs text-gray-400">Rwf {formatPrice(subscription.price)} / {subscription.durationUnit}</p>
+                                             <h3 className="text-sm font-semibold text-white">{subscription.name} plan</h3>
+                                             <p className="text-xs text-gray-400">Rwf {formatPrice(subscription.price)} · {subscription.duration} {subscription.durationUnit}{subscription.duration === 1 ? "" : "s"}</p>
                                         </div>
                                    </div>
-                                   <button type="button" onClick={() => setOpen(false)} title="Close" className="flex items-center justify-center h-8 w-8 rounded-lg border border-white/10 bg-white/5 text-gray-400 cursor-pointer transition-all hover:bg-white/10 hover:text-white hover:border-white/20"><X size={15} strokeWidth={2} /></button>
+                                   <button type="button" onClick={() => setOpen(false)} title="Close" className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/10 bg-white/5 text-gray-400 transition-all hover:border-white/20 hover:bg-white/10 hover:text-white"><X size={15} strokeWidth={2} /></button>
                               </div>
                               <div className="relative px-5 py-5">
                                    <ClientSubscriptionView onComplete={handleComplete} subscription={subscription} />
                               </div>
-                              <div className="absolute inset-x-0 bottom-0 h-px rounded-b-2xl bg-gradient-to-r from-transparent via-blue-600/20 to-transparent" />
                          </DialogPanel>
                     </div>
                </Dialog>

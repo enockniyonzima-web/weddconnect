@@ -106,6 +106,11 @@ async function closePendingTransaction(id: number, status: "CANCELLED" | "FAILED
      return res.count === 1;
 }
 
+/** Admin action: close a stuck pending payment locally (after it has been re-checked). */
+export async function forceClosePendingTransaction(id: number) {
+     return closePendingTransaction(id, "CANCELLED");
+}
+
 export async function failReservation(id: number) {
      await closePendingTransaction(id, "FAILED");
 }
@@ -116,17 +121,43 @@ export type TSyncResult =
      | { state: "PAID" | "PARTIALLY_PAID"; invoice: IIremboPayInvoice }
      | { state: "PENDING"; invoice: IIremboPayInvoice | null } // still open and payable
      | { state: "CANCELLED"; invoice: IIremboPayInvoice | null }
-     | { state: "UNCHANGED"; invoice: IIremboPayInvoice } // not PENDING locally and not paid on IremboPay
+     | { state: "UNCHANGED"; invoice: IIremboPayInvoice | null } // not PENDING locally and not paid on IremboPay
      | { state: "ERROR"; invoice: null }; // IremboPay could not be reached — nothing was changed
 
-export async function fetchIremboInvoice(invoiceNumber: string): Promise<IIremboPayInvoice | null> {
+export type TInvoiceLookup =
+     | { kind: "found"; invoice: IIremboPayInvoice }
+     | { kind: "not-found" } // IremboPay positively says this invoice does not exist
+     | { kind: "unreachable" }; // network/server problem — we know nothing
+
+const errorCodes = (e: unknown): string[] => {
+     const errors = (e as { errors?: { code?: string }[] } | null)?.errors;
+     return Array.isArray(errors) ? errors.map((x) => x?.code ?? "").filter(Boolean) : [];
+};
+
+/**
+ * Looks an invoice up on IremboPay and tells apart "it does not exist" from "we could not ask".
+ * The SDK throws IremboPay's response body on HTTP errors, e.g. { errors: [{ code: "INVOICE_NOT_FOUND" }] }.
+ */
+export async function lookupIremboInvoice(invoiceNumber: string): Promise<TInvoiceLookup> {
      try {
           const res = await iPay.invoice.getInvoice(invoiceNumber);
-          return res?.data ?? null;
+          if (res?.data) return { kind: "found", invoice: res.data };
+          if (errorCodes(res).includes("INVOICE_NOT_FOUND")) return { kind: "not-found" };
+          console.warn("IremboPay getInvoice: empty response", invoiceNumber, res?.message);
+          return { kind: "unreachable" };
      } catch (error) {
+          if (errorCodes(error).includes("INVOICE_NOT_FOUND")) {
+               console.info("IremboPay getInvoice: invoice not found, treating as closed", invoiceNumber);
+               return { kind: "not-found" };
+          }
           console.warn("IremboPay getInvoice error:", invoiceNumber, error);
-          return null;
+          return { kind: "unreachable" };
      }
+}
+
+export async function fetchIremboInvoice(invoiceNumber: string): Promise<IIremboPayInvoice | null> {
+     const r = await lookupIremboInvoice(invoiceNumber);
+     return r.kind === "found" ? r.invoice : null;
 }
 
 /**
@@ -147,8 +178,27 @@ export async function syncIremboTransaction(tx: TSyncable): Promise<TSyncResult>
           return { state: "PENDING", invoice: null };
      }
 
-     const invoice = await fetchIremboInvoice(tx.invoiceNumber);
-     if (!invoice) return { state: "ERROR", invoice: null };
+     const lookup = await lookupIremboInvoice(tx.invoiceNumber);
+     if (lookup.kind === "not-found") {
+          // The invoice no longer exists on IremboPay, so it can never be paid. Release the client so
+          // they can start a fresh payment instead of being blocked forever. (If a payment for it ever
+          // arrives through the webhook, reconcileInvoicePayment still credits it — PAID always wins.)
+          if (tx.transactionStatus === ETransactionStatus.PENDING) {
+               await closePendingTransaction(tx.id, "CANCELLED");
+               return { state: "CANCELLED", invoice: null };
+          }
+          return { state: "UNCHANGED", invoice: null };
+     }
+     if (lookup.kind === "unreachable") {
+          // Unknown outcome. A fresh payment stays blocked (so nobody pays twice), but an old one must
+          // not block the client forever: past the invoice lifetime it can no longer be paid anyway.
+          if (tx.transactionStatus === ETransactionStatus.PENDING && age >= PENDING_INVOICE_TTL_MS) {
+               await closePendingTransaction(tx.id, "CANCELLED");
+               return { state: "CANCELLED", invoice: null };
+          }
+          return { state: "ERROR", invoice: null };
+     }
+     const invoice = lookup.invoice;
 
      const paid = invoice.paymentStatus === "PAID" ? "PAID" : invoice.paymentStatus === "PARTIALLY_PAID" ? "PARTIALLY_PAID" : null;
      if (paid) {

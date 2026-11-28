@@ -97,15 +97,19 @@ export default async function RootLayout({
               theme="dark"
               expand={false}
               closeButton
+              richColors={false}
+              duration={6000}
+              style={{ zIndex: 2147483646 }}
               toastOptions={{
                 classNames: {
-                  toast: "!bg-gray-900 !border !border-gray-800 !text-white !shadow-xl !rounded-xl",
-                  title: "!text-white !font-semibold",
-                  description: "!text-gray-400",
-                  success: "!border-blue-500/40 [&>[data-icon]]:!text-blue-400",
-                  error: "!border-red-500/40 [&>[data-icon]]:!text-red-400",
-                  warning: "!border-yellow-500/40 [&>[data-icon]]:!text-yellow-400",
-                  info: "!border-blue-500/40 [&>[data-icon]]:!text-blue-400",
+                  toast: "!bg-gray-950/95 !backdrop-blur-xl !border !border-gray-700 !text-white !shadow-2xl !rounded-2xl !p-4 !gap-3 !text-sm",
+                  title: "!text-white !font-semibold !text-sm",
+                  description: "!text-gray-300 !text-sm",
+                  icon: "!size-9 !rounded-xl !flex !items-center !justify-center !m-0",
+                  success: "!border-emerald-400/40 !shadow-emerald-900/30 [&_[data-icon]]:!bg-emerald-500/15 [&_[data-icon]]:!text-emerald-300",
+                  error: "!border-rose-400/40 !shadow-rose-900/30 [&_[data-icon]]:!bg-rose-500/15 [&_[data-icon]]:!text-rose-300",
+                  warning: "!border-amber-400/40 !shadow-amber-900/30 [&_[data-icon]]:!bg-amber-500/15 [&_[data-icon]]:!text-amber-300",
+                  info: "!border-blue-400/40 !shadow-blue-900/30 [&_[data-icon]]:!bg-blue-500/15 [&_[data-icon]]:!text-blue-300",
                   closeButton: "!bg-gray-800 !border-gray-700 !text-gray-400 hover:!text-white",
                   actionButton: "!bg-blue-600 !text-white hover:!bg-blue-700",
                   cancelButton: "!bg-gray-800 !text-gray-300 hover:!bg-gray-700",

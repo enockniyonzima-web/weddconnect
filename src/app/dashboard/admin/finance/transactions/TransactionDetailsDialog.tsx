@@ -3,12 +3,12 @@
 import { TTransactionAdmin } from "@/select-types/transaction";
 import { formatRwf } from "@/lib/admin/format";
 import { getDate } from "@/util/DateFunctions";
-import { X, Receipt, User as UserIcon, FileText, Loader2 } from "lucide-react";
+import { X, Receipt, User as UserIcon, FileText, Loader2, Unlock } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { ETransactionStatus } from "@prisma/client";
-import { syncTransactionStatus } from "@/server-actions/irembo-pay/admin";
+import { syncTransactionStatus, closeStuckTransaction } from "@/server-actions/irembo-pay/admin";
 import { ContactClientButtons } from "@/components/buttons/ContactClientButtons";
 import { ResultBadge } from "./TransactionsTable";
 import { TransactionProviderBadge } from "../TransactionProviderBadge";
@@ -20,6 +20,22 @@ export const TransactionDetailsDialog = ({ transaction, onClose }: { transaction
      const [status, setStatus] = useState<ETransactionStatus>(transaction.transactionStatus);
      const [expiryAt, setExpiryAt] = useState<Date | null>(clientSubscription.expiryAt);
      const [syncing, setSyncing] = useState(false);
+     const [closing, setClosing] = useState(false);
+
+     // Frees a client who is blocked by an old payment that never completed.
+     const handleCloseStuck = async () => {
+          if (!window.confirm("Close this pending payment?\n\nWe check it one last time first: if it was paid, the client's plan is activated instead. Otherwise it is closed and the client can start a new payment. If money for it arrives later, it is still credited automatically.")) return;
+          setClosing(true);
+          try {
+               const res = await closeStuckTransaction(transaction.id);
+               if (res.error) return void toast.error(res.error);
+               if (res.outcome === "paid") { setStatus("PAID"); toast.success("This payment was actually paid. The client's plan is now active."); }
+               else { setStatus("CANCELLED"); toast.success("Payment closed. The client can now start a new payment."); }
+               router.refresh();
+          } finally {
+               setClosing(false);
+          }
+     };
 
      // Pending IremboPay transactions are re-checked with IremboPay as soon as they're viewed, so
      // a payment whose webhook never landed gets activated (and a stale one cancelled) right here.
@@ -94,6 +110,18 @@ export const TransactionDetailsDialog = ({ transaction, onClose }: { transaction
                                    </a>
                               )}
                          </section>
+
+                         {status === "PENDING" && (
+                              <section className="flex flex-col gap-3 rounded-xl border border-amber-500/25 bg-amber-500/5 p-4">
+                                   <div>
+                                        <p className="text-sm font-semibold text-amber-200">Is this client stuck?</p>
+                                        <p className="mt-1 text-xs leading-relaxed text-gray-400">While this payment is open the client cannot start a new one. If they say they can&apos;t pay, close it here. It is checked one last time first, so a real payment is never lost.</p>
+                                   </div>
+                                   <button type="button" onClick={handleCloseStuck} disabled={closing || syncing} className="inline-flex w-fit items-center gap-1.5 rounded-lg bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-500/25 disabled:opacity-50">
+                                        {closing ? <Loader2 size={13} className="animate-spin" /> : <Unlock size={13} />} {closing ? "Checking..." : "Close stuck payment"}
+                                   </button>
+                              </section>
+                         )}
 
                          {/* Plan info */}
                          <section className="flex flex-col gap-3">
