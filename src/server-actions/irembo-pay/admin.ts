@@ -3,7 +3,9 @@
 import prisma from "@/lib/prisma";
 import { unstable_rethrow } from "next/navigation";
 import { requireAdmin } from "@/lib/auth-guard";
-import { reconcilePendingIremboTransactions, syncIremboTransaction, TReconcileSummary, TSyncResult } from "@/lib/server/payments";
+import { forceClosePendingTransaction, reconcilePendingIremboTransactions, syncIremboTransaction, TReconcileSummary, TSyncResult } from "@/lib/server/payments";
+import { RevalidatePages } from "@/services/Server";
+import { revalidateFinanceStats } from "@/server-actions/admin-finance";
 import { ETransactionStatus } from "@prisma/client";
 
 /** Admin "Reconcile pending" button: verifies every PENDING IremboPay transaction with IremboPay. */
@@ -52,5 +54,33 @@ export async function syncTransactionStatus(id: number): Promise<{
           unstable_rethrow(error);
           console.error("Sync transaction status error:", error);
           return { error: "Could not check status with IremboPay" };
+     }
+}
+
+/**
+ * Admin "Close stuck payment": re-checks the payment first so a payment that actually went through
+ * is credited, never closed. Only if it is still unpaid (or cannot be checked) is it closed, which
+ * frees the client to start a new payment. A later real payment is still credited by the webhook.
+ */
+export async function closeStuckTransaction(id: number): Promise<{ error?: string; outcome?: "paid" | "closed" | "already-closed" }> {
+     try {
+          await requireAdmin();
+          const tx = await prisma.transaction.findUnique({ where: { id }, select: { id: true, invoiceNumber: true, createdAt: true, transactionStatus: true, provider: true } });
+          if (!tx) return { error: "Transaction not found" };
+          if (tx.transactionStatus !== "PENDING") return { outcome: tx.transactionStatus === "PAID" ? "paid" : "already-closed" };
+
+          const r = tx.provider === "IREMBO_PAY" ? await syncIremboTransaction(tx) : null;
+          if (r && (r.state === "PAID" || r.state === "PARTIALLY_PAID")) return { outcome: "paid" };
+          if (r && r.state === "CANCELLED") return { outcome: "closed" };
+
+          await forceClosePendingTransaction(tx.id);
+          RevalidatePages.transaction();
+          RevalidatePages.clientSubscription();
+          await revalidateFinanceStats();
+          return { outcome: "closed" };
+     } catch (error) {
+          unstable_rethrow(error);
+          console.error("Close stuck transaction error:", error);
+          return { error: "Could not close this payment. Please try again." };
      }
 }

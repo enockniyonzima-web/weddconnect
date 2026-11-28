@@ -1,8 +1,7 @@
-// import { IconType } from "react-icons/lib";
-import DeleteIcon from '@mui/icons-material/Delete';
-import CloseIcon from '@mui/icons-material/Close';
+// Same icons as before (delete / close), now from lucide-react, so MUI and Emotion are no longer needed.
+import { Trash2, X } from "lucide-react";
 
 export const MaterialIcons = {
-     delete: DeleteIcon,
-     close: CloseIcon
-}
+     delete: Trash2,
+     close: X,
+};

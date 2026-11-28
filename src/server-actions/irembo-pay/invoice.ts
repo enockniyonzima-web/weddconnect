@@ -28,6 +28,8 @@ type TCreateInvoiceResult = {
      closedPrevious?: number;
 };
 
+const START_FAILED = "We couldn't start your payment just now. Please try again in a moment. You haven't been charged.";
+
 const isUniqueViolation = (error: unknown) => error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
 
 /**
@@ -37,18 +39,18 @@ const isUniqueViolation = (error: unknown) => error instanceof Prisma.PrismaClie
  */
 export async function createSubscriptionInvoice(subscriptionId: number, phone?: string): Promise<TCreateInvoiceResult> {
      const { user } = await getSessionUser();
-     if (!user) return { error: "Not authenticated" };
+     if (!user) return { error: "Please sign in again to continue with your payment." };
 
      const plan = await prisma.subscription.findUnique({ where: { id: subscriptionId } });
-     if (!plan || !plan.isActive) return { error: "Subscription plan not found" };
-     if (!plan.iremboProductCode) return { error: "This plan is not yet configured for payment" };
+     if (!plan || !plan.isActive) return { error: "This plan is no longer available. Please choose another plan." };
+     if (!plan.iremboProductCode) return { error: "This plan can't be paid online yet. Please contact us and we'll gladly help you subscribe." };
 
      // Google sign-ups get a Client row auto-created with phone:"" (see auth/login/layout.tsx) —
      // so `user.client` alone isn't proof of a usable phone. Persist a freshly-given phone onto
      // that existing client rather than silently discarding it because `user.client` was truthy.
      let client: { id: number; name: string; phone: string } | null = user.client;
      if (!client || !client.phone) {
-          if (!phone) return { error: "A phone number is required to subscribe" };
+          if (!phone) return { error: "Please enter your phone number so we can set up your payment." };
           try {
                client = client
                     ? await updateClientPhone(client.id, phone)
@@ -59,7 +61,7 @@ export async function createSubscriptionInvoice(subscriptionId: number, phone?: 
                client = null;
           }
      }
-     if (!client) return { error: "A phone number is required to subscribe" };
+     if (!client) return { error: "Please enter your phone number so we can set up your payment." };
 
      const rwfAmount = plan.currency === "RWF" ? plan.price : Math.round(plan.price * USD_TO_RWF_RATE);
 
@@ -84,9 +86,9 @@ export async function createSubscriptionInvoice(subscriptionId: number, phone?: 
                RevalidatePages.clientSubscription();
                return { alreadyPaid: true };
           }
-          if (r.state === "PARTIALLY_PAID") return { error: "A previous payment was only partially completed. Please contact us so we can resolve it." };
+          if (r.state === "PARTIALLY_PAID") return { error: "We received part of an earlier payment. Please contact us and we'll sort it out with you. You won't lose what you already paid." };
           // Never open a second invoice while we can't confirm the first one is unpaid.
-          if (r.state === "ERROR") return { error: "We couldn't verify your previous payment with IremboPay. Please try again in a moment." };
+          if (r.state === "ERROR") return { error: "We're still checking a payment you started earlier. Please try again in a minute. You haven't been charged twice." };
           if (r.state === "PENDING") stillOpen.push({ tx, invoice: r.invoice });
           else if (r.state === "CANCELLED" && tx.invoiceNumber) closedPrevious++;
      }
@@ -97,7 +99,7 @@ export async function createSubscriptionInvoice(subscriptionId: number, phone?: 
           const { tx, invoice } = item;
           if (!tx.invoiceNumber) {
                // Another request is creating this invoice right now.
-               return { busy: "Your payment is still being prepared. Please wait a few seconds and try again — you will not be charged twice." };
+               return { busy: "Your payment is still being prepared. Please wait a few seconds and try again. You won't be charged twice." };
           }
           const samePlan = (tx.subscriptionId === null || tx.subscriptionId === plan.id) && tx.amount === rwfAmount;
           if (!keep && samePlan && invoiceRemainingMs(tx, invoice) >= REUSE_MIN_REMAINING_MS) {
@@ -136,7 +138,7 @@ export async function createSubscriptionInvoice(subscriptionId: number, phone?: 
                },
           });
      } catch (error) {
-          if (isUniqueViolation(error)) return { busy: "A payment is already in progress for your account. Please wait a few seconds and try again — you will not be charged twice." };
+          if (isUniqueViolation(error)) return { busy: "A payment is already being prepared for you. Please wait a few seconds and try again. You won't be charged twice." };
           throw error;
      }
 
@@ -156,13 +158,13 @@ export async function createSubscriptionInvoice(subscriptionId: number, phone?: 
           unstable_rethrow(error);
           console.log("IremboPay createInvoice error:", error);
           await failReservation(reservation.id);
-          return { error: "Failed to create invoice" };
+          return { error: START_FAILED };
      }
 
      if (!invoiceRes?.success || !invoiceRes.data) {
           console.log("IremboPay createInvoice rejected:", invoiceRes?.message, invoiceRes?.errors);
           await failReservation(reservation.id);
-          return { error: invoiceRes?.message || "Failed to create invoice" };
+          return { error: START_FAILED };
      }
      const { invoiceNumber, paymentLinkUrl } = invoiceRes.data;
 
@@ -172,10 +174,18 @@ export async function createSubscriptionInvoice(subscriptionId: number, phone?: 
      return { invoiceNumber, paymentLinkUrl, amount: rwfAmount, closedPrevious };
 }
 
+export type TPaymentCheck = {
+     /** paid: plan active · waiting: still payable · closed: can no longer be paid · partial: part received · unknown: couldn't check right now */
+     state: "paid" | "waiting" | "closed" | "partial" | "unknown";
+     /** Kept for older callers (admin tools). */
+     paymentStatus: string;
+     cancelled: boolean;
+};
+
 // Client-facing status check: always re-verifies with IremboPay directly (never trusts the
 // widget's in-browser callback), reconciles our DB if a webhook hasn't landed yet, and cancels
 // the transaction if it has gone stale unpaid. Only the owning client (or an admin) may check it.
-export async function checkInvoiceStatus(invoiceNumber: string): Promise<{ paymentStatus: string; cancelled: boolean } | null> {
+export async function checkInvoiceStatus(invoiceNumber: string): Promise<TPaymentCheck | null> {
      const authUser = await getAuthContext();
      if (!authUser) return null;
      const tx = await prisma.transaction.findUnique({
@@ -186,6 +196,18 @@ export async function checkInvoiceStatus(invoiceNumber: string): Promise<{ payme
      if (!authUser.admin && authUser.client?.id !== tx.clientSubscription.clientId) return null;
 
      const r = await syncIremboTransaction(tx);
-     if (!r.invoice) return r.state === "CANCELLED" ? { paymentStatus: "NEW", cancelled: true } : null;
-     return { paymentStatus: r.invoice.paymentStatus, cancelled: r.state === "CANCELLED" || tx.transactionStatus === "CANCELLED" };
+     const paymentStatus = r.invoice?.paymentStatus ?? (r.state === "PAID" ? "PAID" : "NEW");
+     switch (r.state) {
+          case "PAID": return { state: "paid", paymentStatus: "PAID", cancelled: false };
+          case "PARTIALLY_PAID": return { state: "partial", paymentStatus, cancelled: false };
+          case "PENDING": return { state: "waiting", paymentStatus, cancelled: false };
+          case "CANCELLED": return { state: "closed", paymentStatus, cancelled: true };
+          case "ERROR": return { state: "unknown", paymentStatus, cancelled: false };
+          case "UNCHANGED": {
+               // Not pending on our side any more: report what our records say.
+               if (tx.transactionStatus === "PAID") return { state: "paid", paymentStatus: "PAID", cancelled: false };
+               if (tx.transactionStatus === "PARTIALLY_PAID") return { state: "partial", paymentStatus, cancelled: false };
+               return { state: "closed", paymentStatus, cancelled: true };
+          }
+     }
 }

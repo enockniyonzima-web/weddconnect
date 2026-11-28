@@ -5,7 +5,6 @@ import { useAuthContext } from "@/components/context/AuthContext";
 import { AuthPasswordInput, AuthSubmitBtn, AuthTextInput, GoogleSignBtn } from "@/components/forms/AuthForms";
 import { CredentialsSignin } from "@/server-actions/auth";
 import { getSessionUser } from "@/server-actions/user.actions";
-import { isDateLaterThanToday } from "@/util/DateFunctions";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
@@ -19,7 +18,7 @@ export default function LoginPage() {
      const router = useRouter()
 
      const  redirectUserByType = (type:string, user: TSessionUser | undefined | null) =>{
-          if(user && user.client && (!user.client.subscription || !user.client.subscription.expiryAt || !isDateLaterThanToday(user.client.subscription.expiryAt))) return router.push('/subscribe')
+          if(user && user.client && (!user.client.subscription || !user.client.subscription.expiryAt || new Date(user.client.subscription.expiryAt) <= new Date())) return router.push('/subscribe')
           switch(type){
                case "admin":
                     return router.push('/dashboard/admin');

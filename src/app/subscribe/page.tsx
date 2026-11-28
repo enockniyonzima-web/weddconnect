@@ -2,7 +2,10 @@ import ClientPage from "@/components/layout/ClientPage";
 import { fetchSubscriptions } from "@/server-actions/subscription.actions";
 import { getSessionUser } from "@/server-actions/user.actions";
 import { SSubscriptionCard } from "@/select-types/subscription";
-import { isDateLaterThanToday } from "@/util/DateFunctions";
+import { fetchClientById } from "@/server-actions/client.actions";
+import { SClientProfile } from "@/select-types/client";
+import { getMyPlanState } from "@/lib/client-plan-state";
+import { PlanStatusBanner } from "@/components/views/crm/PlanStatusBanner";
 import { Phone, Sparkles } from "lucide-react";
 import Link from "next/link";
 import { redirect } from "next/navigation";
@@ -17,11 +20,12 @@ export default async function SubscribePage() {
      if (!user) return redirect("/auth/login");
      if (user.admin) return redirect("/dashboard/admin");
 
-     const clientSub = user.client?.subscription ?? null;
-     const isActive = clientSub?.expiryAt ? isDateLaterThanToday(clientSub.expiryAt) : false;
+     // Same rule as the profile pages, so the client always sees one consistent status.
+     const client = user.client ? await fetchClientById(user.client.id, SClientProfile) : null;
+     const state = getMyPlanState(client?.subscription);
 
-     // Already verified active — redirect to posts
-     if (isActive) return redirect("/posts");
+     // A running plan that isn't about to end: nothing to buy here.
+     if (state.kind === "active" && !state.endingSoon) return redirect("/posts");
 
      return (
           <ClientPage>
@@ -36,18 +40,24 @@ export default async function SubscribePage() {
                               <p className="text-gray-400 text-base max-w-md mx-auto">Subscribe to connect with Rwanda&apos;s best wedding photographers, venues, planners and more.</p>
                          </div>
 
+                         {state.kind !== "none" && <PlanStatusBanner state={state} plans={subscriptions} />}
+
                          {/* Plans grid */}
                          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                               {subscriptions.sort((a, b) => a.price - b.price).map((plan, i) => {
-                                   const isExpiredPlan = clientSub?.subscription?.id === plan.id;
+                                   const isMine = "planId" in state && state.planId === plan.id;
+                                   // "Ended" only for a plan the client really had; an unfinished first payment is not "expired".
+                                   const isEndedPlan = isMine && state.kind === "ended";
                                    const isPopular = i === 1;
-                                   const cta = <ClientSubscriptionViewBtn subscription={plan} showBtnName btnSize="md" btnTitle={isExpiredPlan ? "Renew Plan" : "Choose Plan"} />;
+                                   const title = isMine && state.kind === "waiting" ? "Continue payment" : isMine ? "Renew plan" : "Choose this plan";
+                                   const cta = <ClientSubscriptionViewBtn subscription={plan} showBtnName btnSize="md" btnTitle={title} className="w-full" />;
                                    return (
                                         <SubscriptionPlanCard
                                              key={plan.id}
                                              plan={plan}
                                              isPopular={isPopular}
-                                             isExpired={isExpiredPlan}
+                                             isExpired={isEndedPlan}
+                                             endedOn={isEndedPlan && state.kind === "ended" ? state.expiryAt : undefined}
                                              showRwf
                                              cta={cta}
                                         />
