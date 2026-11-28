@@ -29,6 +29,27 @@ const ORPHAN_RESERVATION_MS = 5 * 60 * 1000;
 export const invoiceExpiryFrom = (createdAt: Date) => new Date(createdAt.getTime() + PENDING_INVOICE_TTL_MS);
 
 /**
+ * An open invoice younger than this is never shortened on IremboPay: the client may be paying it
+ * right now (payment window open, or a mobile-money prompt on their phone). Cutting its expiry
+ * mid-payment makes the payment fail on IremboPay's side.
+ */
+const ACTIVE_PAYMENT_GRACE_MS = 30 * 60 * 1000;
+
+/**
+ * Reads an IremboPay date. IremboPay returns offsets without minutes (e.g. "2026-11-29T08:47:55.634+02"),
+ * which JavaScript's Date cannot read ("Invalid Date"). Returns null when the value can't be read,
+ * so callers never act on a bogus date.
+ */
+export function parseIremboDate(value?: string | null): Date | null {
+     if (!value) return null;
+     const raw = value.trim();
+     // Only touch a trailing offset on a date-time (never a bare date like "2026-11-29").
+     const normalized = !raw.includes("T") ? raw : raw.replace(/([+-]\d{2})(\d{2})?$/, (_, h: string, m?: string) => `${h}:${m ?? "00"}`);
+     const d = new Date(normalized);
+     return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/**
  * Single source of truth for turning a confirmed IremboPay payment into an active subscription.
  *
  * Only call this with a payment status that came from IremboPay itself — i.e. from the signed
@@ -86,7 +107,11 @@ export async function reconcileInvoicePayment(
  * "now + 1 min" would actually re-open an already-dead invoice.
  */
 async function expireIremboInvoice(invoiceNumber: string, currentExpiryAt?: string | null): Promise<boolean> {
-     if (currentExpiryAt && new Date(currentExpiryAt).getTime() <= Date.now()) return true;
+     const current = parseIremboDate(currentExpiryAt);
+     // Unknown expiry: leave the invoice alone rather than risk re-opening a dead one.
+     // (We still close it on our side; if it is ever paid, the payment is credited — PAID always wins.)
+     if (!current) return false;
+     if (current.getTime() <= Date.now()) return true;
      try {
           const res = await iPay.invoice.updateInvoice(invoiceNumber, { expiryAt: new Date(Date.now() + 60 * 1000).toISOString() });
           if (!res?.success) console.warn("IremboPay updateInvoice (expire) rejected:", invoiceNumber, res?.message, res?.errors);
@@ -216,16 +241,19 @@ export async function syncIremboTransaction(tx: TSyncable): Promise<TSyncResult>
 }
 
 /** Closes an unpaid invoice on IremboPay (best effort) and marks it CANCELLED here. */
-export async function cancelOpenTransaction(tx: { id: number; invoiceNumber: string }, invoice: IIremboPayInvoice | null) {
+export async function cancelOpenTransaction(tx: { id: number; invoiceNumber: string; createdAt?: Date }, invoice: IIremboPayInvoice | null) {
      // Even if IremboPay refuses the expiry update we still cancel locally: should the client pay
      // that invoice anyway, the webhook/reconcile path honours the payment (PAID always wins).
-     await expireIremboInvoice(tx.invoiceNumber, invoice?.expiryAt);
+     // A recent invoice is only closed on our side, never cut short on IremboPay (see ACTIVE_PAYMENT_GRACE_MS).
+     const recent = tx.createdAt ? Date.now() - tx.createdAt.getTime() < ACTIVE_PAYMENT_GRACE_MS : false;
+     if (!recent) await expireIremboInvoice(tx.invoiceNumber, invoice?.expiryAt);
      return closePendingTransaction(tx.id, "CANCELLED");
 }
 
 /** Time an open invoice has left before it stops being payable. */
 export function invoiceRemainingMs(tx: { createdAt: Date }, invoice: IIremboPayInvoice | null) {
-     const expiry = invoice?.expiryAt ? new Date(invoice.expiryAt) : invoiceExpiryFrom(tx.createdAt);
+     // Our own expiry (we set it when creating the invoice) is the fallback if IremboPay's can't be read.
+     const expiry = parseIremboDate(invoice?.expiryAt) ?? invoiceExpiryFrom(tx.createdAt);
      return expiry.getTime() - Date.now();
 }
 

@@ -4,11 +4,11 @@ import { useAuthContext } from "@/components/context/AuthContext";
 import { InputSize } from "@/components/ui/forms/text-input";
 import { cn } from "@/lib/utils";
 import { TSubscriptionCard } from "@/select-types/subscription";
-import { Dialog, DialogPanel } from "@headlessui/react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
 import {
      CheckCircle, CheckCircle2, Loader2, Phone, ShieldCheck, Wallet, X, Smartphone, CreditCard,
-     Landmark, Clock, RotateCcw, Info, AlertTriangle, PartyPopper, MessageCircle, ArrowRight,
+     Landmark, Clock, RotateCcw, Info, AlertTriangle, PartyPopper, MessageCircle, ArrowRight, ExternalLink,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
@@ -18,6 +18,7 @@ import { showMainNotification } from "@/util/NotificationFuncs";
 import { ENotificationType } from "@/common/CommonTypes";
 import { formatPrice } from "@/util/stringFuncs";
 import { ContactInfo } from "@/lib/data/contact-info";
+import { normalizeRwPhone, PHONE_HINT } from "@/lib/phone";
 import Link from "next/link";
 
 /**
@@ -30,6 +31,17 @@ type Phase = "choose" | "paying" | "confirming" | "success" | "failed" | "waitin
 type Notice = { tone: "error" | "warning" | "info"; text: string } | null;
 
 const SUPPORT_PHONE = ContactInfo[0]?.phone ?? "";
+
+/** Only ever link to IremboPay's own secure payment page. */
+const safePaymentLink = (url?: string) => {
+     try {
+          if (!url) return undefined;
+          const u = new URL(url);
+          return u.protocol === "https:" && (u.hostname === "irembopay.com" || u.hostname.endsWith(".irembopay.com")) ? u.toString() : undefined;
+     } catch {
+          return undefined;
+     }
+};
 const STEPS = ["Choose plan", "Pay", "Confirmed"] as const;
 const stepIndex = (p: Phase) => (p === "choose" ? 0 : p === "success" ? 2 : 1);
 
@@ -40,7 +52,7 @@ const waitingMessage = (elapsedMs: number) => {
      return { title: "Almost there…", text: "Some payments take a few minutes to be confirmed. You can keep this window open, or come back later: your plan will be activated automatically." };
 };
 
-export const ClientSubscriptionView = ({ subscription, onComplete }: { subscription: TSubscriptionCard; onComplete: () => void }) => {
+export const ClientSubscriptionView = ({ subscription, onComplete, onPaymentWindowChange }: { subscription: TSubscriptionCard; onComplete: () => void; onPaymentWindowChange?: (open: boolean) => void }) => {
      const { user } = useAuthContext();
      const router = useRouter();
      const [phase, setPhase] = useState<Phase>("choose");
@@ -48,11 +60,18 @@ export const ClientSubscriptionView = ({ subscription, onComplete }: { subscript
      const [notice, setNotice] = useState<Notice>(null);
      const [elapsed, setElapsed] = useState(0);
      const [phone, setPhone] = useState(user?.client?.phone || "");
-     const [payment, setPayment] = useState<{ number: string; amount?: number; resumedFrom?: Date; closedPrevious: number } | null>(null);
+     const [payment, setPayment] = useState<{ number: string; amount?: number; resumedFrom?: Date; closedPrevious: number; link?: string } | null>(null);
      const stopWatching = useRef<(() => void) | null>(null);
-     const needsPhone = !user?.client?.phone;
+     const starting = useRef(false); // blocks a second payment start from a double tap
+     const paymentWindowOpen = useRef(false); // is the secure payment window showing right now?
+     const currentInvoice = useRef<string | null>(null); // read by the background checker (state would be stale)
+     // Ask for a phone when none is saved, or the saved one can't be used for payment.
+     const [needsPhone, setNeedsPhone] = useState(!normalizeRwPhone(user?.client?.phone));
 
-     useEffect(() => () => stopWatching.current?.(), []);
+     // Kept in a ref so a new callback from the parent never restarts (and silently stops) the payment check.
+     const windowChange = useRef(onPaymentWindowChange);
+     windowChange.current = onPaymentWindowChange;
+     useEffect(() => () => { stopWatching.current?.(); windowChange.current?.(false); }, []);
 
      // Already subscribed: nothing to pay.
      if (phase === "choose" && user?.client?.subscription?.expiryAt) {
@@ -69,8 +88,25 @@ export const ClientSubscriptionView = ({ subscription, onComplete }: { subscript
           }
      }
 
+     const setPaymentWindow = (open: boolean) => {
+          paymentWindowOpen.current = open;
+          windowChange.current?.(open);
+     };
+     /** Bring our window back (closing the payment window if it is still showing). */
+     const returnFromPaymentWindow = () => {
+          if (!paymentWindowOpen.current) return;
+          try { window.IremboPay?.closeModal?.(); } catch { /* window already closed */ }
+          setPaymentWindow(false);
+     };
+
      const finish = (outcome: TPollOutcome) => {
           stopWatching.current = null;
+          // Still paying in the window and no answer yet: keep checking quietly instead of interrupting.
+          if (outcome === "timeout" && paymentWindowOpen.current && currentInvoice.current) {
+               stopWatching.current = watchPayment(currentInvoice.current, { onOutcome: finish, onTick: setElapsed });
+               return;
+          }
+          returnFromPaymentWindow();
           if (outcome === "paid") {
                setPhase("success");
                showMainNotification(`Your ${subscription.name} plan is now active. Enjoy!`, ENotificationType.PASS, { title: "Payment received" });
@@ -84,10 +120,11 @@ export const ClientSubscriptionView = ({ subscription, onComplete }: { subscript
           }
      };
 
-     const startWatching = (invoiceNumber: string, maxMs?: number) => {
+     /** background: keep the current screen (used while the payment window is open). */
+     const startWatching = (invoiceNumber: string, maxMs?: number, background = false) => {
           stopWatching.current?.();
           setElapsed(0);
-          setPhase("confirming");
+          if (!background) setPhase("confirming");
           stopWatching.current = watchPayment(invoiceNumber, { onOutcome: finish, onTick: setElapsed }, maxMs);
      };
 
@@ -95,24 +132,43 @@ export const ClientSubscriptionView = ({ subscription, onComplete }: { subscript
           try {
                await loadIremboScript();
           } catch {
-               setPhase("choose");
-               setNotice({ tone: "error", text: "We couldn't open the payment window. Please check your internet connection and try again. You haven't been charged." });
+               // The page version still works when the window can't load, so we keep checking for the payment.
+               startWatching(invoiceNumber);
+               setNotice({ tone: "error", text: "We couldn't open the payment window. You can use the secure payment page below instead. You haven't been charged." });
                return;
           }
+          currentInvoice.current = invoiceNumber;
           setPhase("paying");
+          // Our window steps aside so the payment window has the whole screen (important on phones).
+          setPaymentWindow(true);
+          // Check quietly in the background too, so a payment is recognised even if the window never reports back.
+          startWatching(invoiceNumber, undefined, true);
           // The window closing doesn't tell us whether they paid — we always check on the server.
-          payInvoice(invoiceNumber, () => startWatching(invoiceNumber));
+          payInvoice(invoiceNumber, () => {
+               setPaymentWindow(false);
+               startWatching(invoiceNumber);
+          });
+     };
+
+     /** "Back to WeddConnect" while the payment window is open. */
+     const leavePaymentWindow = () => {
+          returnFromPaymentWindow();
+          if (currentInvoice.current) startWatching(currentInvoice.current);
      };
 
      const handlePay = async () => {
+          if (starting.current) return;
           setNotice(null);
-          if (needsPhone && !phone.trim()) {
-               setNotice({ tone: "warning", text: "Please enter your phone number so we can set up your payment." });
+          if (needsPhone && !normalizeRwPhone(phone)) {
+               setNotice({ tone: "warning", text: phone.trim() ? `That phone number doesn't look right. ${PHONE_HINT}` : `Please enter your phone number so we can set up your payment. ${PHONE_HINT}` });
                return;
           }
+          starting.current = true;
           setLoading(true);
           try {
-               const res = await createSubscriptionInvoice(subscription.id, needsPhone ? phone.trim() : user?.client?.phone);
+               // The server cleans and checks the number again; a saved number is used when none is typed.
+               const res = await createSubscriptionInvoice(subscription.id, needsPhone ? phone : undefined);
+               if (res.needsPhone) setNeedsPhone(true);
                if (res.alreadyPaid) return finish("paid"); // an earlier payment turned out to be complete
                if (res.busy) {
                     setNotice({ tone: "info", text: res.busy });
@@ -124,11 +180,12 @@ export const ClientSubscriptionView = ({ subscription, onComplete }: { subscript
                     showMainNotification(text, ENotificationType.FAIL, { title: "Payment not started" });
                     return;
                }
-               setPayment({ number: res.invoiceNumber, amount: res.amount, resumedFrom: res.resumedFrom, closedPrevious: res.closedPrevious ?? 0 });
+               setPayment({ number: res.invoiceNumber, amount: res.amount, resumedFrom: res.resumedFrom, closedPrevious: res.closedPrevious ?? 0, link: safePaymentLink(res.paymentLinkUrl) });
                await openPaymentWindow(res.invoiceNumber);
           } catch {
                setNotice({ tone: "error", text: "Something went wrong on our side. Please try again in a moment. You haven't been charged." });
           } finally {
+               starting.current = false;
                setLoading(false);
           }
      };
@@ -160,6 +217,18 @@ export const ClientSubscriptionView = ({ subscription, onComplete }: { subscript
                     })}
                </ol>
 
+               {phase === "paying" && typeof document !== "undefined" && createPortal(
+                    <motion.button
+                         type="button"
+                         onClick={leavePaymentWindow}
+                         initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 6 }}
+                         className="fixed left-1/2 top-[calc(env(safe-area-inset-top)+0.5rem)] z-[2147483000] -translate-x-1/2 rounded-full border border-white/15 bg-gray-950/90 px-4 py-2 text-xs font-semibold text-white shadow-xl backdrop-blur hover:bg-gray-900"
+                    >
+                         ← Back to WeddConnect
+                    </motion.button>,
+                    document.body
+               )}
+
                <AnimatePresence mode="wait">
                     <motion.div key={phase} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.2 }}>
                          {phase === "choose" && (
@@ -184,13 +253,13 @@ export const ClientSubscriptionView = ({ subscription, onComplete }: { subscript
                                         <label className="flex flex-col gap-1.5">
                                              <span className="text-xs font-medium text-gray-300">Your phone number <span className="text-rose-400">*</span></span>
                                              <input
-                                                  type="tel" inputMode="tel" autoComplete="tel"
+                                                  type="tel" inputMode="numeric" autoComplete="tel" maxLength={16}
                                                   value={phone}
                                                   onChange={(e) => setPhone(e.target.value)}
-                                                  placeholder="e.g. 0788 000 000"
+                                                  placeholder="e.g. 0788123456"
                                                   className="w-full rounded-xl border border-white/10 bg-black/30 px-4 py-3 text-sm text-white transition-colors placeholder:text-gray-600 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
                                              />
-                                             <span className="text-[11px] text-gray-500">We only ask for this once, to set up your account.</span>
+                                             <span className="text-[11px] text-gray-500">Your Rwandan mobile number. We only ask for this once.</span>
                                         </label>
                                    )}
 
@@ -232,6 +301,8 @@ export const ClientSubscriptionView = ({ subscription, onComplete }: { subscript
                                         <p className="mx-auto mt-2 max-w-xs text-sm text-gray-400">{wait.text}</p>
                                    </div>
                                    {payment && <PaymentSummary payment={payment} amount={amount} />}
+                                   {notice && <NoticeBox notice={notice} />}
+                                   {payment?.link && <PaymentPageLink href={payment.link} />}
                                    <div className="grid w-full grid-cols-1 gap-2 sm:grid-cols-2">
                                         {payment && (
                                              <button type="button" onClick={() => openPaymentWindow(payment.number)} className="rounded-full border border-white/10 py-2.5 text-sm text-gray-200 transition-colors hover:bg-white/5">
@@ -345,6 +416,13 @@ const Outcome = ({ icon, tone, title, text, primary, secondary }: { icon: React.
      </div>
 );
 
+/** Fallback to IremboPay's full secure page (opens in a new tab; we keep checking here). */
+const PaymentPageLink = ({ href }: { href: string }) => (
+     <a href={href} target="_blank" rel="noopener noreferrer" className="flex w-full items-center justify-center gap-2 rounded-xl border border-blue-500/30 bg-blue-500/10 px-4 py-3 text-sm font-medium text-blue-100 transition-colors hover:bg-blue-500/20">
+          <ExternalLink size={15} /> Trouble paying? Open the secure payment page
+     </a>
+);
+
 // Shows exactly what is being paid, plus reassurance when an earlier payment was reused or closed.
 const PaymentSummary = ({ payment, amount }: { payment: { number: string; resumedFrom?: Date; closedPrevious: number }; amount: number }) => (
      <div className="flex w-full flex-col gap-3 text-left">
@@ -366,12 +444,34 @@ const PaymentSummary = ({ payment, amount }: { payment: { number: string; resume
 
 export const ClientSubscriptionViewBtn = ({ subscription, showBtnName = true, showBtnIcon, btnSize = "md", btnTitle = "Choose Plan", onComplete, className }: { subscription: TSubscriptionCard; showBtnName?: boolean; showBtnIcon?: boolean; btnSize?: InputSize; btnTitle?: string; onComplete?: () => void; className?: string }) => {
      const [open, setOpen] = useState(false);
+     // While the secure payment window is open, our window hides (but keeps its state) so the
+     // payment window gets the whole screen, can scroll on phones, and nothing traps its focus.
+     const [paymentWindowOpen, setPaymentWindowOpen] = useState(false);
+     const [mounted, setMounted] = useState(false);
      const sizeClasses: Record<InputSize, string> = { sm: "h-8 px-3 text-xs gap-1.5", md: "h-10 px-4 text-sm gap-2", lg: "h-12 px-5 text-base gap-2" };
      const iconSizes: Record<InputSize, number> = { sm: 14, md: 16, lg: 18 };
-     const handleComplete = () => {
-          setOpen(false);
-          onComplete?.();
-     };
+     const visible = open && !paymentWindowOpen;
+
+     useEffect(() => setMounted(true), []);
+
+     // Lock page scroll only while our own window is showing.
+     useEffect(() => {
+          if (!visible) return;
+          const prev = document.body.style.overflow;
+          document.body.style.overflow = "hidden";
+          return () => { document.body.style.overflow = prev; };
+     }, [visible]);
+
+     // Escape closes our window (never while the payment window is open).
+     useEffect(() => {
+          if (!visible) return;
+          const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+          document.addEventListener("keydown", onKey);
+          return () => document.removeEventListener("keydown", onKey);
+     }, [visible]);
+
+     const close = () => { setOpen(false); setPaymentWindowOpen(false); };
+     const handleComplete = () => { close(); onComplete?.(); };
 
      return (
           <>
@@ -379,27 +479,30 @@ export const ClientSubscriptionViewBtn = ({ subscription, showBtnName = true, sh
                     {showBtnIcon && <Wallet size={iconSizes[btnSize]} strokeWidth={2} className="shrink-0" />}
                     {showBtnName && <span>{btnTitle}</span>}
                </button>
-               <Dialog open={open} onClose={() => setOpen(false)} className="relative z-50">
-                    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" aria-hidden="true" />
-                    <div className="fixed inset-0 flex items-center justify-center p-4">
-                         <DialogPanel className="relative max-h-[90vh] w-[92vw] max-w-lg overflow-y-auto rounded-2xl border border-white/10 bg-gray-900 shadow-2xl shadow-black/50">
-                              <div className="absolute inset-x-0 top-0 h-0.5 rounded-t-2xl bg-gradient-to-r from-blue-600 via-blue-500 to-blue-900" />
-                              <div className="sticky top-0 z-10 flex items-center justify-between gap-3 rounded-t-2xl border-b border-white/5 bg-gray-900/95 px-5 py-4 backdrop-blur-md">
-                                   <div className="flex items-center gap-2.5">
-                                        <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-600 text-white shadow-md shadow-blue-600/25"><Wallet size={16} strokeWidth={2} /></div>
-                                        <div>
-                                             <h3 className="text-sm font-semibold text-white">{subscription.name} plan</h3>
-                                             <p className="text-xs text-gray-400">Rwf {formatPrice(subscription.price)} · {subscription.duration} {subscription.durationUnit}{subscription.duration === 1 ? "" : "s"}</p>
+               {mounted && open && createPortal(
+                    <div className={cn("fixed inset-0 z-50", !visible && "hidden")} role="dialog" aria-modal={visible} aria-label={`${subscription.name} plan payment`}>
+                         <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" aria-hidden="true" onClick={close} />
+                         <div className="absolute inset-0 flex items-end justify-center p-0 sm:items-center sm:p-4 pointer-events-none">
+                              <div className="pointer-events-auto relative max-h-[92dvh] w-full overflow-y-auto overscroll-contain rounded-t-3xl border border-white/10 bg-gray-900 shadow-2xl shadow-black/50 sm:max-h-[90vh] sm:w-[92vw] sm:max-w-lg sm:rounded-2xl">
+                                   <div className="absolute inset-x-0 top-0 h-0.5 bg-gradient-to-r from-blue-600 via-blue-500 to-blue-900" />
+                                   <div className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-white/5 bg-gray-900/95 px-5 py-4 backdrop-blur-md">
+                                        <div className="flex items-center gap-2.5">
+                                             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-600 text-white shadow-md shadow-blue-600/25"><Wallet size={16} strokeWidth={2} /></div>
+                                             <div>
+                                                  <h3 className="text-sm font-semibold text-white">{subscription.name} plan</h3>
+                                                  <p className="text-xs text-gray-400">Rwf {formatPrice(subscription.price)} · {subscription.duration} {subscription.durationUnit}{subscription.duration === 1 ? "" : "s"}</p>
+                                             </div>
                                         </div>
+                                        <button type="button" onClick={close} title="Close" aria-label="Close" className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border border-white/10 bg-white/5 text-gray-400 transition-all hover:border-white/20 hover:bg-white/10 hover:text-white"><X size={16} strokeWidth={2} /></button>
                                    </div>
-                                   <button type="button" onClick={() => setOpen(false)} title="Close" className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/10 bg-white/5 text-gray-400 transition-all hover:border-white/20 hover:bg-white/10 hover:text-white"><X size={15} strokeWidth={2} /></button>
+                                   <div className="relative px-5 py-5 pb-[calc(env(safe-area-inset-bottom)+1.25rem)]">
+                                        <ClientSubscriptionView onComplete={handleComplete} subscription={subscription} onPaymentWindowChange={setPaymentWindowOpen} />
+                                   </div>
                               </div>
-                              <div className="relative px-5 py-5">
-                                   <ClientSubscriptionView onComplete={handleComplete} subscription={subscription} />
-                              </div>
-                         </DialogPanel>
-                    </div>
-               </Dialog>
+                         </div>
+                    </div>,
+                    document.body
+               )}
           </>
      );
 };
